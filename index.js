@@ -3,6 +3,7 @@ import crypto from "crypto";
 import dotenv from "dotenv";
 import fs from "fs/promises";
 import path from "path";
+import { MongoClient } from "mongodb";
 
 dotenv.config();
 
@@ -15,6 +16,15 @@ const outputRoot = process.env.OUTPUT_DIR || process.cwd();
 const maxDocFilesInFullScan = Number(process.env.MAX_DOC_FILES_IN_FULL_SCAN || 30);
 const schemaVersion = "1.0.0";
 const maxFilePreviewChars = Number(process.env.MAX_FILE_PREVIEW_CHARS || 800);
+const kvRestUrl = process.env.KV_REST_API_URL;
+const kvRestToken = process.env.KV_REST_API_TOKEN;
+const kvEnabled = Boolean(kvRestUrl && kvRestToken);
+const defaultRepo = process.env.DEFAULT_REPO || "";
+const mongoUri = process.env.MONGODB_URI;
+const mongoDbName = process.env.MONGODB_DB_NAME || "repo_listener";
+const mongoEnabled = Boolean(mongoUri);
+let mongoClient;
+let mongoDb;
 
 if (!secret) {
   throw new Error("Missing WEBHOOK_SECRET in .env");
@@ -282,6 +292,37 @@ async function ensureDir(dirPath) {
 }
 
 async function writeLocalOutputs(payload, analysis, deliveryId) {
+  const repoName = payload.repository?.full_name;
+  const repoKeyName = repoKey(payload);
+  if (mongoEnabled) {
+    const existingData = await getRepoData(repoKeyName);
+    const existingChangelog = existingData?.docs?.changelog || "";
+    const header = "# Changelog\n\n";
+    const nextChangelog = existingChangelog
+      ? `${existingChangelog.trimEnd()}\n\n${buildChangelogEntry(analysis)}\n`
+      : `${header}${buildChangelogEntry(analysis)}\n`;
+    const runRecord = {
+      deliveryId,
+      receivedAt: new Date().toISOString(),
+      repo: repoName,
+      before: payload.before,
+      after: payload.after,
+      confidence: analysis.confidence,
+    };
+    const runs = Array.isArray(existingData?.runs) ? existingData.runs.slice(-99) : [];
+    runs.push(runRecord);
+    await upsertRepoData(repoKeyName, repoName, {
+      docs: {
+        ...(existingData?.docs || {}),
+        changelog: nextChangelog,
+        impactedDocs: buildImpactedDocsContent(analysis),
+      },
+      latestReport: analysis,
+      runs,
+    });
+    return;
+  }
+
   const docsDir = path.join(outputRoot, "docs");
   const analysisDir = path.join(outputRoot, "analysis");
   const runsDir = path.join(outputRoot, "runs");
@@ -334,6 +375,52 @@ function repoKey(payload) {
   return (payload.repository?.full_name || "unknown-repo").replace(/[\/\\]/g, "__");
 }
 
+function repoKeyFromName(repoName) {
+  return (repoName || "unknown-repo").replace(/[\/\\]/g, "__");
+}
+
+async function initMongo() {
+  if (!mongoEnabled) return;
+  mongoClient = new MongoClient(mongoUri);
+  await mongoClient.connect();
+  mongoDb = mongoClient.db(mongoDbName);
+  await Promise.all([
+    mongoDb.collection("repo_data").createIndex({ updatedAt: -1 }),
+    mongoDb.collection("snapshots").createIndex({ updatedAt: -1 }),
+    mongoDb.collection("snapshots").createIndex({ repoKey: 1 }, { unique: true }),
+  ]);
+  console.log(`MongoDB enabled (db=${mongoDbName})`);
+}
+
+function repoDataCollection() {
+  return mongoDb.collection("repo_data");
+}
+
+function snapshotsCollection() {
+  return mongoDb.collection("snapshots");
+}
+
+async function getRepoData(repoKeyName) {
+  if (!mongoEnabled) return null;
+  return repoDataCollection().findOne({ _id: repoKeyName });
+}
+
+async function upsertRepoData(repoKeyName, repoName, patch) {
+  if (!mongoEnabled) return;
+  const now = new Date().toISOString();
+  await repoDataCollection().updateOne(
+    { _id: repoKeyName },
+    {
+      $set: {
+        ...patch,
+        repo: repoName,
+        updatedAt: now,
+      },
+    },
+    { upsert: true }
+  );
+}
+
 function summaryMarkdownFromFacts(repoFacts, docsFacts, gaps, heading = "Repository Summary") {
   const lines = [];
   lines.push(`# ${heading}`);
@@ -373,6 +460,41 @@ function summaryMarkdownFromFacts(repoFacts, docsFacts, gaps, heading = "Reposit
     lines.push("");
   }
   return lines.join("\n");
+}
+
+async function kvPipeline(commands) {
+  if (!kvEnabled) return null;
+  const response = await fetch(`${kvRestUrl}/pipeline`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${kvRestToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(commands),
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`KV pipeline failed: ${response.status} ${text}`);
+  }
+  return response.json();
+}
+
+async function kvSetJson(key, value) {
+  if (!kvEnabled) return false;
+  await kvPipeline([["SET", key, JSON.stringify(value)]]);
+  return true;
+}
+
+async function kvGetJson(key) {
+  if (!kvEnabled) return null;
+  const result = await kvPipeline([["GET", key]]);
+  const raw = result?.[0]?.result;
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 function fileTypeFromPath(filePath) {
@@ -470,7 +592,28 @@ async function readJsonOrDefault(filePath, fallback) {
   }
 }
 
-async function writeFrontendIndexes({ fileIndex, contentIndex, searchIndex }) {
+async function writeFrontendIndexes({ repoKeyName, repoName, fileIndex, contentIndex, searchIndex }) {
+  if (mongoEnabled) {
+    await upsertRepoData(repoKeyName, repoName, {
+      fileIndex: {
+        schemaVersion,
+        generatedAt: new Date().toISOString(),
+        items: fileIndex,
+      },
+      contentIndex: {
+        schemaVersion,
+        generatedAt: new Date().toISOString(),
+        items: contentIndex,
+      },
+      searchIndex: {
+        schemaVersion,
+        generatedAt: new Date().toISOString(),
+        items: searchIndex,
+      },
+    });
+    return;
+  }
+
   const analysisDir = path.join(outputRoot, "analysis");
   await ensureDir(analysisDir);
   await Promise.all([
@@ -781,62 +924,73 @@ async function runInitialFullScan(payload) {
     mode: "full_scan",
   };
 
-  const analysisDir = path.join(outputRoot, "analysis");
-  const docsDir = path.join(outputRoot, "docs");
-  await Promise.all([ensureDir(analysisDir), ensureDir(docsDir)]);
+  const summary = summaryMarkdownFromFacts(
+    repoFacts,
+    docsFacts,
+    gaps,
+    "Repository Summary (Full Scan)"
+  );
+  const statePayload = {
+    schemaVersion,
+    repo: payload.repository?.full_name,
+    lastScannedSha: sha,
+    updatedAt: new Date().toISOString(),
+    initialized: true,
+  };
+  const detectedFileContents = {
+    schemaVersion,
+    generatedAt: new Date().toISOString(),
+    repo: payload.repository?.full_name,
+    sha,
+    items: Array.from(detectedContentsMap.values()).sort((a, b) => a.path.localeCompare(b.path)),
+  };
 
-  await Promise.all([
-    fs.writeFile(
-      path.join(analysisDir, "repo-facts.json"),
-      JSON.stringify(repoFacts, null, 2),
-      "utf8"
-    ),
-    fs.writeFile(
-      path.join(analysisDir, "docs-facts.json"),
-      JSON.stringify(docsFacts, null, 2),
-      "utf8"
-    ),
-    fs.writeFile(path.join(analysisDir, "gaps.json"), JSON.stringify(gaps, null, 2), "utf8"),
-    fs.writeFile(
-      path.join(docsDir, "SUMMARY.md"),
-      summaryMarkdownFromFacts(repoFacts, docsFacts, gaps, "Repository Summary (Full Scan)"),
-      "utf8"
-    ),
-    fs.writeFile(
-      path.join(analysisDir, `state-${key}.json`),
-      JSON.stringify(
-        {
-          schemaVersion,
-          repo: payload.repository?.full_name,
-          lastScannedSha: sha,
-          updatedAt: new Date().toISOString(),
-          initialized: true,
-        },
-        null,
-        2
+  if (mongoEnabled) {
+    const existing = await getRepoData(key);
+    await upsertRepoData(key, payload.repository?.full_name, {
+      repoFacts,
+      docsFacts,
+      gaps,
+      state: statePayload,
+      detectedContents: detectedFileContents,
+      docs: {
+        ...(existing?.docs || {}),
+        summary,
+      },
+    });
+  } else {
+    const analysisDir = path.join(outputRoot, "analysis");
+    const docsDir = path.join(outputRoot, "docs");
+    await Promise.all([ensureDir(analysisDir), ensureDir(docsDir)]);
+    await Promise.all([
+      fs.writeFile(
+        path.join(analysisDir, "repo-facts.json"),
+        JSON.stringify(repoFacts, null, 2),
+        "utf8"
       ),
-      "utf8"
-    ),
-    fs.writeFile(
-      path.join(analysisDir, "detected-file-contents.json"),
-      JSON.stringify(
-        {
-          schemaVersion,
-          generatedAt: new Date().toISOString(),
-          repo: payload.repository?.full_name,
-          sha,
-          items: Array.from(detectedContentsMap.values()).sort((a, b) =>
-            a.path.localeCompare(b.path)
-          ),
-        },
-        null,
-        2
+      fs.writeFile(
+        path.join(analysisDir, "docs-facts.json"),
+        JSON.stringify(docsFacts, null, 2),
+        "utf8"
       ),
-      "utf8"
-    ),
-  ]);
+      fs.writeFile(path.join(analysisDir, "gaps.json"), JSON.stringify(gaps, null, 2), "utf8"),
+      fs.writeFile(path.join(docsDir, "SUMMARY.md"), summary, "utf8"),
+      fs.writeFile(
+        path.join(analysisDir, `state-${key}.json`),
+        JSON.stringify(statePayload, null, 2),
+        "utf8"
+      ),
+      fs.writeFile(
+        path.join(analysisDir, "detected-file-contents.json"),
+        JSON.stringify(detectedFileContents, null, 2),
+        "utf8"
+      ),
+    ]);
+  }
 
   await writeFrontendIndexes({
+    repoKeyName: key,
+    repoName: payload.repository?.full_name,
     fileIndex,
     contentIndex: contentIndex.sort((a, b) => a.path.localeCompare(b.path)),
     searchIndex: searchIndex.sort((a, b) => a.path.localeCompare(b.path)),
@@ -859,60 +1013,68 @@ async function runIncrementalScan(payload, compareData) {
   let repoFacts = {};
   let docsFacts = {};
   let gaps = {};
-  repoFacts = await readJsonOrDefault(path.join(outputRoot, "analysis", "repo-facts.json"), {
-    schemaVersion,
-    repo: payload.repository?.full_name,
-    branch: payload.ref,
-    sha: after,
-    totalFiles: 0,
-    apiCandidateFiles: 0,
-    schemaCandidateFiles: 0,
-    docsFiles: 0,
-    extensionCounts: {},
-    endpointInventory: [],
-    generatedAt: new Date().toISOString(),
-    mode: "incremental_scan",
-  });
-  docsFacts = await readJsonOrDefault(path.join(outputRoot, "analysis", "docs-facts.json"), {
-    schemaVersion,
-    repo: payload.repository?.full_name,
-    branch: payload.ref,
-    sha: after,
-    totalDocs: 0,
-    indexedDocs: [],
-    headingCount: 0,
-    mentionedEndpoints: 0,
-    generatedAt: new Date().toISOString(),
-    mode: "incremental_scan",
-  });
-  gaps = await readJsonOrDefault(path.join(outputRoot, "analysis", "gaps.json"), {
-    schemaVersion,
-    repo: payload.repository?.full_name,
-    sha: after,
-    generatedAt: new Date().toISOString(),
-    endpointsMissingInDocs: [],
-    schemasMissingInDocs: [],
-    mode: "incremental_scan",
-  });
+  const repoData = mongoEnabled ? await getRepoData(key) : null;
 
-  const fileIndexData = await readJsonOrDefault(path.join(outputRoot, "analysis", "file-index.json"), {
-    schemaVersion,
-    items: [],
-  });
-  const contentIndexData = await readJsonOrDefault(
-    path.join(outputRoot, "analysis", "content-index.json"),
-    {
-      schemaVersion,
-      items: [],
-    }
-  );
-  const searchIndexData = await readJsonOrDefault(
-    path.join(outputRoot, "analysis", "search-index.json"),
-    {
-      schemaVersion,
-      items: [],
-    }
-  );
+  repoFacts = mongoEnabled
+    ? repoData?.repoFacts || {}
+    : await readJsonOrDefault(path.join(outputRoot, "analysis", "repo-facts.json"), {
+        schemaVersion,
+        repo: payload.repository?.full_name,
+        branch: payload.ref,
+        sha: after,
+        totalFiles: 0,
+        apiCandidateFiles: 0,
+        schemaCandidateFiles: 0,
+        docsFiles: 0,
+        extensionCounts: {},
+        endpointInventory: [],
+        generatedAt: new Date().toISOString(),
+        mode: "incremental_scan",
+      });
+  docsFacts = mongoEnabled
+    ? repoData?.docsFacts || {}
+    : await readJsonOrDefault(path.join(outputRoot, "analysis", "docs-facts.json"), {
+        schemaVersion,
+        repo: payload.repository?.full_name,
+        branch: payload.ref,
+        sha: after,
+        totalDocs: 0,
+        indexedDocs: [],
+        headingCount: 0,
+        mentionedEndpoints: 0,
+        generatedAt: new Date().toISOString(),
+        mode: "incremental_scan",
+      });
+  gaps = mongoEnabled
+    ? repoData?.gaps || {}
+    : await readJsonOrDefault(path.join(outputRoot, "analysis", "gaps.json"), {
+        schemaVersion,
+        repo: payload.repository?.full_name,
+        sha: after,
+        generatedAt: new Date().toISOString(),
+        endpointsMissingInDocs: [],
+        schemasMissingInDocs: [],
+        mode: "incremental_scan",
+      });
+
+  const fileIndexData = mongoEnabled
+    ? repoData?.fileIndex || { schemaVersion, items: [] }
+    : await readJsonOrDefault(path.join(outputRoot, "analysis", "file-index.json"), {
+        schemaVersion,
+        items: [],
+      });
+  const contentIndexData = mongoEnabled
+    ? repoData?.contentIndex || { schemaVersion, items: [] }
+    : await readJsonOrDefault(path.join(outputRoot, "analysis", "content-index.json"), {
+        schemaVersion,
+        items: [],
+      });
+  const searchIndexData = mongoEnabled
+    ? repoData?.searchIndex || { schemaVersion, items: [] }
+    : await readJsonOrDefault(path.join(outputRoot, "analysis", "search-index.json"), {
+        schemaVersion,
+        items: [],
+      });
 
   const fileIndexMap = new Map((fileIndexData.items || []).map((item) => [item.path, item]));
   const contentIndexMap = new Map((contentIndexData.items || []).map((item) => [item.path, item]));
@@ -1010,10 +1172,6 @@ async function runIncrementalScan(payload, compareData) {
   gaps.endpointsMissingInDocs = endpointGaps;
   gaps.schemasMissingInDocs = schemaGaps;
 
-  const analysisDir = path.join(outputRoot, "analysis");
-  const docsDir = path.join(outputRoot, "docs");
-  await Promise.all([ensureDir(analysisDir), ensureDir(docsDir)]);
-
   const shortSha = (after || "").slice(0, 7) || String(Date.now());
   const patchSummaryLines = [];
   patchSummaryLines.push(`# Patch Summary ${shortSha}`);
@@ -1082,65 +1240,258 @@ async function runIncrementalScan(payload, compareData) {
   }
   repoFacts.extensionCounts = nextExtensionCounts;
 
-  await Promise.all([
-    fs.writeFile(
-      path.join(analysisDir, "repo-facts.json"),
-      JSON.stringify(repoFacts, null, 2),
-      "utf8"
-    ),
-    fs.writeFile(
-      path.join(analysisDir, "docs-facts.json"),
-      JSON.stringify(docsFacts, null, 2),
-      "utf8"
-    ),
-    fs.writeFile(path.join(analysisDir, "gaps.json"), JSON.stringify(gaps, null, 2), "utf8"),
-    fs.writeFile(
-      path.join(analysisDir, `patch-summary-${shortSha}.md`),
-      patchSummaryLines.join("\n"),
-      "utf8"
-    ),
-    fs.writeFile(
-      path.join(docsDir, "SUMMARY.md"),
-      summaryMarkdownFromFacts(repoFacts, docsFacts, gaps, "Repository Summary (Incremental)"),
-      "utf8"
-    ),
-    fs.writeFile(
-      path.join(analysisDir, `state-${key}.json`),
-      JSON.stringify(
-        {
-          schemaVersion,
-          repo: payload.repository?.full_name,
-          lastScannedSha: after,
-          updatedAt: new Date().toISOString(),
-          initialized: true,
-        },
-        null,
-        2
+  const summary = summaryMarkdownFromFacts(
+    repoFacts,
+    docsFacts,
+    gaps,
+    "Repository Summary (Incremental)"
+  );
+  const statePayload = {
+    schemaVersion,
+    repo: payload.repository?.full_name,
+    lastScannedSha: after,
+    updatedAt: new Date().toISOString(),
+    initialized: true,
+  };
+  const detectedFileContents = {
+    schemaVersion,
+    generatedAt: new Date().toISOString(),
+    repo: payload.repository?.full_name,
+    sha: after,
+    items: detectedContents.sort((a, b) => a.path.localeCompare(b.path)),
+  };
+  const patchSummary = {
+    shortSha,
+    generatedAt: new Date().toISOString(),
+    content: patchSummaryLines.join("\n"),
+  };
+
+  if (mongoEnabled) {
+    const existing = await getRepoData(key);
+    const patchSummaries = Array.isArray(existing?.patchSummaries)
+      ? existing.patchSummaries.slice(-49)
+      : [];
+    patchSummaries.push(patchSummary);
+    await upsertRepoData(key, payload.repository?.full_name, {
+      repoFacts,
+      docsFacts,
+      gaps,
+      state: statePayload,
+      detectedContents: detectedFileContents,
+      patchSummaries,
+      docs: {
+        ...(existing?.docs || {}),
+        summary,
+      },
+    });
+  } else {
+    const analysisDir = path.join(outputRoot, "analysis");
+    const docsDir = path.join(outputRoot, "docs");
+    await Promise.all([ensureDir(analysisDir), ensureDir(docsDir)]);
+    await Promise.all([
+      fs.writeFile(
+        path.join(analysisDir, "repo-facts.json"),
+        JSON.stringify(repoFacts, null, 2),
+        "utf8"
       ),
-      "utf8"
-    ),
-    fs.writeFile(
-      path.join(analysisDir, "detected-file-contents.json"),
-      JSON.stringify(
-        {
-          schemaVersion,
-          generatedAt: new Date().toISOString(),
-          repo: payload.repository?.full_name,
-          sha: after,
-          items: detectedContents.sort((a, b) => a.path.localeCompare(b.path)),
-        },
-        null,
-        2
+      fs.writeFile(
+        path.join(analysisDir, "docs-facts.json"),
+        JSON.stringify(docsFacts, null, 2),
+        "utf8"
       ),
-      "utf8"
-    ),
-  ]);
+      fs.writeFile(path.join(analysisDir, "gaps.json"), JSON.stringify(gaps, null, 2), "utf8"),
+      fs.writeFile(
+        path.join(analysisDir, `patch-summary-${shortSha}.md`),
+        patchSummary.content,
+        "utf8"
+      ),
+      fs.writeFile(path.join(docsDir, "SUMMARY.md"), summary, "utf8"),
+      fs.writeFile(
+        path.join(analysisDir, `state-${key}.json`),
+        JSON.stringify(statePayload, null, 2),
+        "utf8"
+      ),
+      fs.writeFile(
+        path.join(analysisDir, "detected-file-contents.json"),
+        JSON.stringify(detectedFileContents, null, 2),
+        "utf8"
+      ),
+    ]);
+  }
 
   await writeFrontendIndexes({
+    repoKeyName: key,
+    repoName: payload.repository?.full_name,
     fileIndex: Array.from(fileIndexMap.values()).sort((a, b) => a.path.localeCompare(b.path)),
     contentIndex: Array.from(contentIndexMap.values()).sort((a, b) => a.path.localeCompare(b.path)),
     searchIndex: Array.from(searchIndexMap.values()).sort((a, b) => a.path.localeCompare(b.path)),
   });
+}
+
+async function readTextOrDefault(filePath, fallback = "") {
+  try {
+    return await fs.readFile(filePath, "utf8");
+  } catch {
+    return fallback;
+  }
+}
+
+async function buildSnapshotFromDisk(payload, analysis, deliveryId, prResult) {
+  const repoName = payload.repository?.full_name;
+  const repoKeyName = repoKey(payload);
+
+  if (mongoEnabled) {
+    const repoData = await getRepoData(repoKeyName);
+    return {
+      schemaVersion,
+      repo: repoName,
+      repoKey: repoKeyName,
+      branch: payload.ref,
+      deliveryId,
+      updatedAt: new Date().toISOString(),
+      analysis,
+      prResult,
+      repoFacts: repoData?.repoFacts || {},
+      docsFacts: repoData?.docsFacts || {},
+      gaps: repoData?.gaps || {},
+      fileIndex: repoData?.fileIndex || { schemaVersion, items: [] },
+      contentIndex: repoData?.contentIndex || { schemaVersion, items: [] },
+      searchIndex: repoData?.searchIndex || { schemaVersion, items: [] },
+      detectedContents: repoData?.detectedContents || { schemaVersion, items: [] },
+      docs: {
+        changelog: repoData?.docs?.changelog || "",
+        impactedDocs: repoData?.docs?.impactedDocs || "",
+        summary: repoData?.docs?.summary || "",
+      },
+      state: repoData?.state || {},
+    };
+  }
+
+  const analysisDir = path.join(outputRoot, "analysis");
+  const docsDir = path.join(outputRoot, "docs");
+
+  const repoFacts = await readJsonOrDefault(path.join(analysisDir, "repo-facts.json"), {});
+  const docsFacts = await readJsonOrDefault(path.join(analysisDir, "docs-facts.json"), {});
+  const gaps = await readJsonOrDefault(path.join(analysisDir, "gaps.json"), {});
+  const fileIndex = await readJsonOrDefault(path.join(analysisDir, "file-index.json"), {
+    schemaVersion,
+    items: [],
+  });
+  const contentIndex = await readJsonOrDefault(path.join(analysisDir, "content-index.json"), {
+    schemaVersion,
+    items: [],
+  });
+  const searchIndex = await readJsonOrDefault(path.join(analysisDir, "search-index.json"), {
+    schemaVersion,
+    items: [],
+  });
+  const detectedContents = await readJsonOrDefault(
+    path.join(analysisDir, "detected-file-contents.json"),
+    {
+      schemaVersion,
+      items: [],
+    }
+  );
+  const state = await readJsonOrDefault(path.join(analysisDir, `state-${repoKeyName}.json`), {});
+
+  const changelog = await readTextOrDefault(path.join(docsDir, "CHANGELOG.md"), "");
+  const impactedDocs = await readTextOrDefault(path.join(docsDir, "IMPACTED_DOCS.md"), "");
+  const summary = await readTextOrDefault(path.join(docsDir, "SUMMARY.md"), "");
+
+  return {
+    schemaVersion,
+    repo: repoName,
+    repoKey: repoKeyName,
+    branch: payload.ref,
+    deliveryId,
+    updatedAt: new Date().toISOString(),
+    analysis,
+    prResult,
+    repoFacts,
+    docsFacts,
+    gaps,
+    fileIndex,
+    contentIndex,
+    searchIndex,
+    detectedContents,
+    docs: {
+      changelog,
+      impactedDocs,
+      summary,
+    },
+    state,
+  };
+}
+
+async function persistSnapshot(snapshot) {
+  const repoBase = `repo_listener:${snapshot.repoKey}`;
+  const writes = [];
+  if (kvEnabled) {
+    writes.push(kvSetJson(`${repoBase}:latest`, snapshot));
+    writes.push(kvSetJson("repo_listener:last_repo", { repo: snapshot.repo, repoKey: snapshot.repoKey }));
+  }
+  if (mongoEnabled) {
+    writes.push(
+      snapshotsCollection().updateOne(
+        { repoKey: snapshot.repoKey },
+        {
+          $set: {
+            repoKey: snapshot.repoKey,
+            repo: snapshot.repo,
+            updatedAt: new Date().toISOString(),
+            snapshot,
+          },
+        },
+        { upsert: true }
+      )
+    );
+  }
+  const analysisDir = path.join(outputRoot, "analysis");
+  if (!mongoEnabled) {
+    await ensureDir(analysisDir);
+    writes.push(
+      fs.writeFile(
+        path.join(analysisDir, "api-latest.json"),
+        JSON.stringify(snapshot, null, 2),
+        "utf8"
+      )
+    );
+  }
+  await Promise.all(writes);
+}
+
+async function getSnapshotForApi(repoNameQuery) {
+  const repoName = repoNameQuery || defaultRepo;
+  const repoKeyName = repoKeyFromName(repoName);
+
+  if (kvEnabled) {
+    let keyToUse = repoKeyName;
+    if (!repoName) {
+      const lastRepo = await kvGetJson("repo_listener:last_repo");
+      keyToUse = lastRepo?.repoKey || repoKeyName;
+    }
+    if (keyToUse && keyToUse !== "unknown-repo") {
+      const snapshot = await kvGetJson(`repo_listener:${keyToUse}:latest`);
+      if (snapshot) return snapshot;
+    }
+  }
+
+  if (mongoEnabled) {
+    if (repoName) {
+      const snapshotDoc = await snapshotsCollection().findOne({
+        repoKey: repoKeyFromName(repoName),
+      });
+      if (snapshotDoc?.snapshot) return snapshotDoc.snapshot;
+    }
+    const latestSnapshot = await snapshotsCollection()
+      .find({})
+      .sort({ updatedAt: -1 })
+      .limit(1)
+      .next();
+    if (latestSnapshot?.snapshot) return latestSnapshot.snapshot;
+  }
+
+  return readJsonOrDefault(path.join(outputRoot, "analysis", "api-latest.json"), null);
 }
 
 async function upsertRepoFile(owner, repo, branch, targetPath, content, message) {
@@ -1261,11 +1612,16 @@ async function processPushEvent(payload, deliveryId) {
 
   const key = repoKey(payload);
   let hasState = false;
-  try {
-    await fs.access(path.join(outputRoot, "analysis", `state-${key}.json`));
-    hasState = true;
-  } catch {
-    hasState = false;
+  if (mongoEnabled) {
+    const repoData = await getRepoData(key);
+    hasState = Boolean(repoData?.state?.initialized);
+  } else {
+    try {
+      await fs.access(path.join(outputRoot, "analysis", `state-${key}.json`));
+      hasState = true;
+    } catch {
+      hasState = false;
+    }
   }
 
   if (!hasState) {
@@ -1286,15 +1642,122 @@ async function processPushEvent(payload, deliveryId) {
     impactedText
   );
 
+  const snapshot = await buildSnapshotFromDisk(payload, analysis, deliveryId, prResult);
+  await persistSnapshot(snapshot);
+
   console.log("Analysis complete:", {
     repo: analysis.repo,
     confidence: analysis.confidence,
     files: analysis.totalFilesChanged,
     pr: prResult,
   });
+
+  return {
+    repo: analysis.repo,
+    confidence: analysis.confidence,
+    files: analysis.totalFilesChanged,
+    kvEnabled,
+    pr: prResult,
+  };
 }
 
-app.post("/webhooks", (req, res) => {
+app.get("/api/overview", async (req, res) => {
+  try {
+    const snapshot = await getSnapshotForApi(req.query.repo);
+    if (!snapshot) {
+      return res.status(404).json({ error: "No snapshot available yet" });
+    }
+    return res.json({
+      schemaVersion: snapshot.schemaVersion,
+      repo: snapshot.repo,
+      branch: snapshot.branch,
+      updatedAt: snapshot.updatedAt,
+      deliveryId: snapshot.deliveryId,
+      kvEnabled,
+      state: snapshot.state,
+      analysis: snapshot.analysis,
+      repoFacts: snapshot.repoFacts,
+      docsFacts: snapshot.docsFacts,
+      gaps: snapshot.gaps,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/latest", async (req, res) => {
+  try {
+    const snapshot = await getSnapshotForApi(req.query.repo);
+    if (!snapshot) {
+      return res.status(404).json({ error: "No snapshot available yet" });
+    }
+    return res.json(snapshot);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/file-index", async (req, res) => {
+  try {
+    const snapshot = await getSnapshotForApi(req.query.repo);
+    if (!snapshot) {
+      return res.status(404).json({ error: "No snapshot available yet" });
+    }
+    return res.json(snapshot.fileIndex || { schemaVersion, items: [] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/content-index", async (req, res) => {
+  try {
+    const snapshot = await getSnapshotForApi(req.query.repo);
+    if (!snapshot) {
+      return res.status(404).json({ error: "No snapshot available yet" });
+    }
+    return res.json(snapshot.contentIndex || { schemaVersion, items: [] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/search-index", async (req, res) => {
+  try {
+    const snapshot = await getSnapshotForApi(req.query.repo);
+    if (!snapshot) {
+      return res.status(404).json({ error: "No snapshot available yet" });
+    }
+    return res.json(snapshot.searchIndex || { schemaVersion, items: [] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/gaps", async (req, res) => {
+  try {
+    const snapshot = await getSnapshotForApi(req.query.repo);
+    if (!snapshot) {
+      return res.status(404).json({ error: "No snapshot available yet" });
+    }
+    return res.json(snapshot.gaps || { schemaVersion, endpointsMissingInDocs: [], schemasMissingInDocs: [] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/detected-contents", async (req, res) => {
+  try {
+    const snapshot = await getSnapshotForApi(req.query.repo);
+    if (!snapshot) {
+      return res.status(404).json({ error: "No snapshot available yet" });
+    }
+    return res.json(snapshot.detectedContents || { schemaVersion, items: [] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/webhooks", async (req, res) => {
   const deliveryId = req.header("x-github-delivery") || `delivery-${Date.now()}`;
   console.log("Webhook hit:", deliveryId);
 
@@ -1311,12 +1774,25 @@ app.post("/webhooks", (req, res) => {
     return res.status(200).send("Ignored: non-push event");
   }
 
-  res.status(202).send("Accepted");
-  processPushEvent(payload, deliveryId).catch((err) => {
+  try {
+    const result = await processPushEvent(payload, deliveryId);
+    return res.status(200).json({ ok: true, event, deliveryId, result });
+  } catch (err) {
     console.error("Push processing failed:", err.message);
-  });
+    return res.status(500).json({ ok: false, event, deliveryId, error: err.message });
+  }
 });
 
-app.listen(port, () => {
-  console.log(`Listening on port ${port}`);
-});
+async function startServer() {
+  try {
+    await initMongo();
+    app.listen(port, () => {
+      console.log(`Listening on port ${port}`);
+    });
+  } catch (err) {
+    console.error("Failed to start server:", err.message);
+    process.exit(1);
+  }
+}
+
+startServer();
